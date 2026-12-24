@@ -229,6 +229,30 @@ fn a_new_chats_initial_context_belongs_to_its_returned_session() {
 }
 
 #[test]
+fn replayed_usage_supersedes_an_earlier_unclaimed_reading() {
+	let mut chat = Chat::opening();
+	chat.app.launch.start = crate::Start::Pick(None);
+	chat.app.answer(
+		&mut chat.ui,
+		Request {
+			what:   Pending::Initialize,
+			method: acp::AGENT_METHOD_NAMES.initialize,
+			params: Value::Null,
+		},
+		Ok(json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true}})),
+	);
+	chat.update_in(
+		"saved",
+		json!({"sessionUpdate": "usage_update", "used": 120_000, "size": 200_000}),
+	);
+	chat.app.reopen(acp::SessionId::new("saved"));
+	chat
+		.update_in("saved", json!({"sessionUpdate": "usage_update", "used": 5_000, "size": 200_000}));
+	chat.reply(|p| matches!(p, Pending::Load(_)), Ok(json!({})));
+	assert_eq!(chat.app.transcript.session.usage.as_ref().map(|u| u.used), Some(5_000));
+}
+
+#[test]
 fn switching_chats_preserves_only_the_new_sessions_initial_context() {
 	let mut chat = Chat::opened(json!({"protocolVersion": 1}));
 	chat.update_in("s1", json!({"sessionUpdate": "usage_update", "used": 120_000, "size": 200_000}));
