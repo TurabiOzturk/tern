@@ -121,6 +121,10 @@ impl App {
 						) {
 							return;
 						}
+						if let acp::SessionUpdate::UsageUpdate(usage) = note.update {
+							self.session.pending_usage.insert(note.session_id, usage);
+							return;
+						}
 					},
 				}
 				let agy_call = if self.agy() {
