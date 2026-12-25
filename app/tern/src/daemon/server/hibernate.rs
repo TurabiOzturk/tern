@@ -1152,7 +1152,10 @@ impl Daemon {
 				"its program works",
 			),
 			(
-				matches!(p.attention.state(), AttentionState::Working | AttentionState::Waiting),
+				matches!(p.attention.state(), AttentionState::Working | AttentionState::Waiting)
+					|| surfaces
+						.live()
+						.is_some_and(|s| s.doc().has_blocking_overlay()),
 				"its program waits on its user",
 			),
 			(surfaces.page().is_some(), "its program shows a page"),
@@ -1422,7 +1425,11 @@ impl Daemon {
 			return;
 		}
 		self.reload_hibernate();
-		let settings = self.defaults.hibernate.clone();
+		self.scan_idle_with(self.defaults.hibernate.clone());
+	}
+
+	/// Applies one idle scan with an already loaded host policy.
+	pub(super) fn scan_idle_with(&mut self, settings: HibernateSettings) {
 		if !settings.enabled
 			|| (settings.idle_minutes == 0 && settings.visible_idle_minutes == 0)
 			|| self.legacy_viewer()
@@ -1449,7 +1456,13 @@ impl Daemon {
 				settings.idle_minutes
 			};
 			let limit = Duration::from_secs(u64::from(minutes) * 60);
-			if minutes == 0 || p.wrote_at.elapsed() < limit || p.last_input_at.elapsed() < limit {
+			// Chat redraws are not activity; new work and user input are.
+			let activity = if p.handles.handle.is_some() {
+				p.attention.since
+			} else {
+				p.wrote_at
+			};
+			if minutes == 0 || activity.elapsed() < limit || p.last_input_at.elapsed() < limit {
 				if let Some(p) = self.panes.get_mut(&pane) {
 					p.last_cpu = None;
 				}

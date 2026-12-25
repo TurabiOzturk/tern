@@ -6709,6 +6709,84 @@ fn settle_sleep(daemon: &mut Daemon, wakeup: &Wakeup) {
 	}
 }
 
+/// A quiet, resumable real job with a previous low-CPU sample.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn idle_chat(daemon: &mut Daemon) -> process::Job {
+	let (_, job) = daemon.sleep_candidate(7, false).expect("resumable chat");
+	let (samples, _) = process::tree_usage(job.pid, false);
+	let ago = Instant::now()
+		.checked_sub(Duration::from_secs(120))
+		.unwrap();
+	let pane = daemon.panes.get_mut(&7).unwrap();
+	pane.last_input_at = ago;
+	pane.wrote_at = ago;
+	pane.attention.since = ago;
+	pane.last_cpu = Some((samples.expect("live job samples"), ago));
+	daemon.defaults.hibernate.idle_minutes = 1;
+	daemon.defaults.hibernate.visible_idle_minutes = 1;
+	daemon.defaults.hibernate.min_rss_mb = 0;
+	job
+}
+
+/// An idle chat's rendering traffic must not keep its worker and heap alive.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn idle_chat_background_output_does_not_prevent_hibernation() {
+	let dir = tempfile::tempdir().unwrap();
+	let (wakeup, mut daemon, _window, _session) = sleepy_daemon(dir.path(), "exit 0");
+	let job = idle_chat(&mut daemon);
+	let pane = daemon.panes.get_mut(&7).unwrap();
+	pane
+		.term
+		.screen_mut()
+		.feed(b"\x1b_tsp;f;{\"sf\":\"s1\",\"s\":2,\"ops\":[[\"set\",\"ed\",{\"cursor\":0}]]}\x1b\\");
+	answer(7, pane);
+	pane.wrote_at = Instant::now();
+	daemon.scan_idle_with(daemon.defaults.hibernate.clone());
+	settle_sleep(&mut daemon, &wakeup);
+	assert!(daemon.panes[&7].is_hibernated(), "background rendering kept the idle chat awake");
+	assert!(!job.alive(), "a hibernated chat must release its worker process");
+	assert!(daemon.panes[&7].term.child_pid().is_none());
+	assert!(daemon.panes[&7].term.screen().surfaces().live().is_none());
+}
+
+/// Ignoring rendering must not stop work, permissions, new input or a
+/// just-ended turn.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn idle_chat_hibernation_preserves_work_prompts_and_recent_activity() {
+	let cases: [(&str, &[u8], bool); 5] = [
+		("working", b"\x1b]7501;state=working\x07", false),
+		("blocked", b"\x1b]7501;state=blocked\x07", false),
+		(
+			"permission overlay",
+			b"\x1b_tsp;f;{\"sf\":\"s1\",\"s\":2,\"ops\":[[\"add\",\"ov\",\"s1\",null,{\"id\":\"ov\",\"k\":\"col\",\"p\":{\"role\":\"omp.overlay.permission\"}}]]}\x1b\\",
+			false,
+		),
+		("recent input", b"", true),
+		("just finished", b"\x1b]7501;state=done\x07", false),
+	];
+	for (case, output, recent_input) in cases {
+		let dir = tempfile::tempdir().unwrap();
+		let (_wakeup, mut daemon, _window, _session) = sleepy_daemon(dir.path(), "exit 0");
+		let job = idle_chat(&mut daemon);
+		let pane = daemon.panes.get_mut(&7).unwrap();
+		pane.term.screen_mut().feed(output);
+		answer(7, pane);
+		pane.wrote_at = Instant::now();
+		if case != "just finished" {
+			pane.attention.since = Instant::now()
+				.checked_sub(Duration::from_secs(120))
+				.unwrap();
+		}
+		if recent_input {
+			pane.last_input_at = Instant::now();
+		}
+		daemon.scan_idle_with(daemon.defaults.hibernate.clone());
+		assert!(daemon.panes[&7].sleep.is_awake() && job.alive(), "{case} was put to sleep");
+	}
+}
+
 /// A program put to sleep while it works is heard working again once it
 /// woke.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
