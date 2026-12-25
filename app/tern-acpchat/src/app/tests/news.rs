@@ -56,7 +56,7 @@ impl Chat {
 			method: acp::AGENT_METHOD_NAMES.initialize,
 			params: Value::Null,
 		};
-		self.app.answer(&mut self.ui, request, Ok(init()));
+		self.app.answer(&mut self.ui, 0, request, Ok(init()));
 	}
 
 	/// The session it asked for opens as `id`.
@@ -307,7 +307,7 @@ fn an_unknown_version_records_nothing() {
 		params: Value::Null,
 	};
 	let init = json!({"protocolVersion": 1, "agentInfo": {"name": "Agy", "version": "dev"}});
-	chat.app.answer(&mut chat.ui, request, Ok(init));
+	chat.app.answer(&mut chat.ui, 0, request, Ok(init));
 	chat.news_settled();
 	assert!(chat.news_cards().is_empty());
 	assert_eq!(calls.load(Ordering::Relaxed), 0);

@@ -43,10 +43,21 @@ pub(super) fn advertised_name(
 
 impl App {
 	/// An answer to one of our requests.
-	pub(super) fn answer(&mut self, ui: &mut Ui, request: Request, result: Result<Value, RpcError>) {
+	pub(super) fn answer(
+		&mut self,
+		ui: &mut Ui,
+		request_id: u64,
+		request: Request,
+		result: Result<Value, RpcError>,
+	) {
 		let result = match result {
 			Ok(value) => value,
-			Err(err) => return self.refused(ui, request, err),
+			Err(err) => {
+				if matches!(request.what, Pending::New(..) | Pending::Fork(_)) {
+					self.session.pending_usage.remove(&request_id);
+				}
+				return self.refused(ui, request, err);
+			},
 		};
 		// Gemini, Qwen and OpenCode answer with the legacy `models` state.
 		if matches!(
@@ -133,6 +144,7 @@ impl App {
 							self.transcript.start_session(keep);
 							ui.raw(&osc::title(self.name()));
 						}
+						self.session.pending_usage.retain(|&id, _| id == request_id);
 						if let Some(place) = renewal {
 							self.renewed(&r.session_id, place);
 						}
@@ -149,7 +161,10 @@ impl App {
 						};
 						self.adopt(ui, r.session_id, r.modes, r.config_options, default.as_deref());
 					},
-					Err(err) => self.malformed("session/new", &err),
+					Err(err) => {
+						self.session.pending_usage.remove(&request_id);
+						self.malformed("session/new", &err);
+					},
 				}
 			},
 			Pending::Load(id) => match serde_json::from_value::<acp::LoadSessionResponse>(result) {
@@ -173,12 +188,28 @@ impl App {
 				}
 			},
 			Pending::Fork(_) => match serde_json::from_value::<acp::ForkSessionResponse>(result) {
-				Ok(r) if self.agent.caps().is_some_and(|c| c.load_session) => self.reopen(r.session_id),
+				Ok(r) if self.agent.caps().is_some_and(|c| c.load_session) => {
+					let confirmed = self
+						.session
+						.pending_usage
+						.remove(&request_id)
+						.and_then(|mut readings| readings.remove(&r.session_id));
+					if let Some(reading) = confirmed {
+						let mut only = std::collections::HashMap::new();
+						only.insert(r.session_id.clone(), reading);
+						self.session.pending_usage.insert(request_id, only);
+					}
+					self.reopen(r.session_id);
+				},
 				Ok(r) => {
+					self.session.pending_usage.retain(|&id, _| id == request_id);
 					self.transcript.forget_rewind_context();
 					self.adopt(ui, r.session_id, r.modes, r.config_options, None);
 				},
-				Err(err) => self.malformed("session/fork", &err),
+				Err(err) => {
+					self.session.pending_usage.remove(&request_id);
+					self.malformed("session/fork", &err);
+				},
 			},
 			Pending::Newest => match serde_json::from_value::<acp::ListSessionsResponse>(result) {
 				Ok(r) => match r
@@ -287,9 +318,6 @@ impl App {
 	/// A request failed: `-32000` (and Goose's missing provider) opens the
 	/// sign-in sheet; `-32800` means it was cancelled.
 	fn refused(&mut self, ui: &mut Ui, request: Request, err: RpcError) {
-		if matches!(request.what, Pending::New(..) | Pending::Fork(_)) {
-			self.session.pending_usage.clear();
-		}
 		if err.code == RpcError::REQUEST_CANCELLED {
 			return self.request_cancelled(ui, request);
 		}

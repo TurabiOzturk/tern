@@ -282,16 +282,18 @@ pub(super) struct Requests {
 
 impl Requests {
 	/// Sends `request` over `client` and keeps it until it is answered.
-	pub(super) fn issue(&mut self, client: &Client, request: Request) {
+	pub(super) fn issue(&mut self, client: &Client, request: Request) -> u64 {
 		let id = client.request(request.method, &request.params);
 		self.pending.insert(id, request);
+		id
 	}
 
 	/// Sends `request` with `params` on the wire in place of its own: a
 	/// secret goes to the agent but is never kept.
-	pub(super) fn issue_secret(&mut self, client: &Client, request: Request, params: &Value) {
+	pub(super) fn issue_secret(&mut self, client: &Client, request: Request, params: &Value) -> u64 {
 		let id = client.request(request.method, params);
 		self.pending.insert(id, request);
+		id
 	}
 
 	/// Our request `id` was answered: what it was, unless it was forgotten.

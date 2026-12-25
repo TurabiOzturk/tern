@@ -96,7 +96,7 @@ use std::{
 use serde_json::{Value, json};
 use stencil_acp::{
 	acp,
-	ext::{self, Quota, RateLimit, Subagent, SubagentState, cursor},
+	ext::{self, LimitStatus, Quota, RateLimit, Subagent, SubagentState, cursor},
 };
 use stencil_filetype::FileType;
 use stencil_image::Format;
@@ -211,21 +211,64 @@ pub struct Limits {
 }
 
 impl Limits {
-	/// A legacy `_claude/rateLimit` event. An update without a utilization
-	/// keeps the shown one while the window hasn't reset.
-	fn update(&mut self, mut limit: RateLimit) {
+	/// Metadata preserving the limits accumulated while a reading is pending.
+	pub(super) fn metadata(&self) -> Option<acp::Meta> {
+		let mut event = serde_json::Map::new();
+		let mut windows = serde_json::Map::new();
+		let status = |status: LimitStatus| match status {
+			LimitStatus::Allowed => "allowed",
+			LimitStatus::Warning => "allowed_warning",
+			LimitStatus::Rejected => "rejected",
+		};
+		for limit in [&self.five_hour, &self.seven_day].into_iter().flatten() {
+			if let Some(window) = &limit.window {
+				windows.insert(
+					window.clone(),
+					json!({
+						"status": status(limit.status),
+						"utilization": limit.utilization,
+						"resetsAt": limit.resets_at,
+					}),
+				);
+			}
+		}
+		if let Some(limit) = &self.other {
+			event.insert("status".to_owned(), json!(status(limit.status)));
+			if let Some(window) = &limit.window {
+				event.insert("rateLimitType".to_owned(), json!(window));
+			}
+			event.insert("utilization".to_owned(), json!(limit.utilization));
+			event.insert("resetsAt".to_owned(), json!(limit.resets_at));
+			event.insert("unifiedWindows".to_owned(), json!(windows));
+		} else if let Some((window, value)) = windows.iter().next() {
+			event = value.as_object().cloned().unwrap_or_default();
+			event.insert("rateLimitType".to_owned(), json!(window));
+			event.insert("unifiedWindows".to_owned(), json!(windows));
+		} else {
+			return None;
+		}
+		let mut meta = acp::Meta::new();
+		meta.insert("_claude/rateLimit".to_owned(), serde_json::Value::Object(event));
+		Some(meta)
+	}
+}
+
+impl Limits {
+	/// A legacy `_claude/rateLimit` event. An update without what its
+	/// window doesn't know keeps the shown values while the window hasn't
+	/// reset. For example, a delta only says its window and status.
+	pub(super) fn update(&mut self, mut limit: RateLimit) {
 		let slot = match limit.window.as_deref() {
 			Some("five_hour") => &mut self.five_hour,
 			Some("seven_day") => &mut self.seven_day,
 			_ => &mut self.other,
 		};
-		if limit.utilization.is_none()
-			&& limit.resets_at.is_some()
-			&& let Some(old) = slot
+		if let Some(old) = slot
 			&& old.window == limit.window
-			&& old.resets_at == limit.resets_at
+			&& (limit.resets_at.is_none() || old.resets_at == limit.resets_at)
 		{
-			limit.utilization = old.utilization;
+			limit.utilization = limit.utilization.or(old.utilization);
+			limit.resets_at = limit.resets_at.or(old.resets_at);
 		}
 		*slot = Some(limit);
 	}
@@ -917,6 +960,48 @@ impl Transcript {
 				loc.entry -= gone;
 			}
 		}
+	}
+
+	/// Applies a session's early usage reading through the same path as a
+	/// session's live usage.
+	pub(super) fn apply_usage_to_active(
+		&mut self,
+		usage: acp::UsageUpdate,
+		now: u64,
+		blob: &mut dyn FnMut(Vec<u8>, &str) -> Option<String>,
+	) -> bool {
+		self.apply(acp::SessionUpdate::UsageUpdate(usage), now, blob) == Effect::Usage
+	}
+
+	/// Applies an update's rate-limit deltas through the same rules as live
+	/// usage and keeps the accumulated limits in the pending reading.
+	pub(super) fn merge_pending_limits(
+		&self,
+		pending: &mut acp::UsageUpdate,
+		next: acp::UsageUpdate,
+	) {
+		let mut limits = self.session.limits.clone();
+		for limit in RateLimit::from_meta(pending.meta.as_ref()) {
+			limits.update(limit);
+		}
+		for limit in RateLimit::from_meta(next.meta.as_ref()) {
+			limits.update(limit);
+		}
+		pending.used = next.used;
+		pending.size = next.size;
+		pending.cost = next.cost;
+		pending.meta = limits.metadata();
+	}
+
+	/// Applies a session's early usage reading through the same path as a
+	/// session's live usage.
+	pub(super) fn apply_captured_usage(
+		&mut self,
+		usage: acp::UsageUpdate,
+		now: u64,
+		blob: &mut dyn FnMut(Vec<u8>, &str) -> Option<String>,
+	) -> bool {
+		self.apply_usage_to_active(usage, now, blob)
 	}
 
 	/// Folds in one `session/update` of thread `thread` (a subagent's

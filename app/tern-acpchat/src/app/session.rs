@@ -269,7 +269,6 @@ impl App {
 	/// once forked. For a rewind it is cut after the message `cut` names, with
 	/// the transcript entries to keep should the agent refuse.
 	pub(super) fn fork_session(&mut self, id: acp::SessionId, cut: Option<(&ForkPoint, usize)>) {
-		self.session.pending_usage.clear();
 		let dirs = self.launch.add_dirs.clone();
 		let (servers, dirs) = self.extras(&dirs);
 		let mut meta = self.session_meta();
@@ -293,7 +292,6 @@ impl App {
 	/// Keep the cut on the request, so a failed switch leaves the old
 	/// transcript intact and a retried request uses the same boundary.
 	pub(super) fn new_session_with_prefix(&mut self, keep: usize) {
-		self.session.pending_usage.clear();
 		let dirs = self.launch.add_dirs.clone();
 		let (servers, dirs) = self.extras(&dirs);
 		let request = acp::NewSessionRequest::new(self.launch.cwd.clone())
@@ -307,7 +305,6 @@ impl App {
 	/// reopen: once it opens, the chat moves there and says why the
 	/// conversation didn't come along.
 	fn renew_in(&mut self, place: Place) {
-		self.session.pending_usage.clear();
 		let (servers, dirs) = self.extras(&place.add_dirs);
 		let request = acp::NewSessionRequest::new(place.cwd.clone())
 			.mcp_servers(servers)
@@ -686,13 +683,22 @@ impl App {
 				ui.raw(&clear);
 			}
 		}
-		let usage = self.session.pending_usage.remove(&id).map(|usage| {
-			acp::SessionNotification::new(id.clone(), acp::SessionUpdate::UsageUpdate(usage))
-		});
-		self.session.pending_usage.clear();
-		self.session.id = Some(id);
-		if let Some(usage) = usage {
-			self.event(ui, Event::Update(usage));
+		if let Some(usage) = self
+			.session
+			.pending_usage
+			.values_mut()
+			.find_map(|readings| readings.remove(&id))
+		{
+			self.session.id = Some(id.clone());
+			self.event(
+				ui,
+				Event::Update(acp::SessionNotification::new(
+					id,
+					acp::SessionUpdate::UsageUpdate(usage),
+				)),
+			);
+		} else {
+			self.session.id = Some(id);
 		}
 		self.sign_in.signed_out = false;
 		self.index_session(None);

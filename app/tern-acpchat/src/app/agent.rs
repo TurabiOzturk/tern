@@ -374,7 +374,8 @@ impl App {
 		let Some(client) = &self.agent.client else {
 			return;
 		};
-		self.requests.issue(client, request);
+		let id = self.requests.issue(client, request);
+		self.session.pending_usage.remove(&id);
 	}
 
 	/// Respawns the agent and reopens the session it had.

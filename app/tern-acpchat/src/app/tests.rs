@@ -234,6 +234,7 @@ fn replayed_usage_supersedes_an_earlier_unclaimed_reading() {
 	chat.app.launch.start = crate::Start::Pick(None);
 	chat.app.answer(
 		&mut chat.ui,
+		0,
 		Request {
 			what:   Pending::Initialize,
 			method: acp::AGENT_METHOD_NAMES.initialize,
@@ -252,6 +253,71 @@ fn replayed_usage_supersedes_an_earlier_unclaimed_reading() {
 	assert_eq!(chat.app.transcript.session.usage.as_ref().map(|u| u.used), Some(5_000));
 }
 
+#[test]
+fn a_second_new_session_preserves_first_pending_usage() {
+	let mut chat = Chat::awaiting_new_session(json!({"protocolVersion": 1}));
+	chat.update_in(
+		"first",
+		json!({"sessionUpdate": "usage_update", "used": 40_000, "size": 200_000}),
+	);
+	chat.app.new_session();
+	chat
+		.update_in("first", json!({"sessionUpdate": "usage_update", "used": 4_000, "size": 200_000}));
+	let ids = chat.app.requests.ids(|p| matches!(p, Pending::New(..)));
+	assert_eq!(ids.len(), 2);
+	let first = if ids[0] < ids[1] { ids[0] } else { ids[1] };
+	let request = chat.app.requests.answered(first).unwrap();
+	chat
+		.app
+		.answer(&mut chat.ui, first, request, Ok(json!({"sessionId": "first"})));
+	assert_eq!(chat.app.transcript.session.usage.as_ref().map(|u| u.used), Some(4_000));
+}
+#[test]
+fn a_pending_five_hour_limit_survives_a_second_token_only_reading() {
+	let mut chat = Chat::awaiting_new_session(json!({"protocolVersion": 1}));
+	chat.update_in("fresh", json!({"sessionUpdate": "usage_update", "used": 40_000, "size": 200_000,
+		"_meta": {"_claude/rateLimit": {"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.4, "resetsAt": 100}}}));
+	chat.update_in(
+		"fresh",
+		json!({"sessionUpdate": "usage_update", "used": 4_000, "size": 200_000,
+		"_meta": {"_claude/rateLimit": {"status": "allowed", "rateLimitType": "five_hour"}}}),
+	);
+	chat.reply(|p| matches!(p, Pending::New(..)), Ok(json!({"sessionId": "fresh"})));
+	assert_eq!(chat.app.transcript.session.usage.as_ref().map(|u| u.used), Some(4_000));
+	assert_eq!(
+		chat
+			.app
+			.transcript
+			.session
+			.limits
+			.five_hour
+			.as_ref()
+			.and_then(|l| l.utilization),
+		Some(0.4)
+	);
+}
+#[test]
+fn idle_picker_usage_is_not_reused_as_the_loaded_sessions_context() {
+	let mut chat = Chat::opening();
+	chat.app.launch.start = crate::Start::Pick(None);
+	chat.app.answer(
+		&mut chat.ui,
+		0,
+		Request {
+			what:   Pending::Initialize,
+			method: acp::AGENT_METHOD_NAMES.initialize,
+			params: Value::Null,
+		},
+		Ok(json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true}})),
+	);
+	chat.update_in(
+		"saved",
+		json!({"sessionUpdate": "usage_update", "used": 120_000, "size": 200_000}),
+	);
+	chat.app.reopen(acp::SessionId::new("saved"));
+	chat.reply(|p| matches!(p, Pending::Load(_)), Ok(json!({})));
+	assert!(chat.app.transcript.session.usage.is_none());
+}
 #[test]
 fn switching_chats_preserves_only_the_new_sessions_initial_context() {
 	let mut chat = Chat::opened(json!({"protocolVersion": 1}));
@@ -894,6 +960,7 @@ impl Chat {
 		let mut chat = Self::opening();
 		chat.app.answer(
 			&mut chat.ui,
+			0,
 			Request {
 				what:   Pending::Initialize,
 				method: acp::AGENT_METHOD_NAMES.initialize,
@@ -1003,7 +1070,7 @@ impl Chat {
 		let ids = self.app.requests.ids(picks);
 		assert_eq!(ids.len(), 1, "requests in flight");
 		let request = self.app.requests.answered(ids[0]).expect("in flight");
-		self.app.answer(&mut self.ui, request, result);
+		self.app.answer(&mut self.ui, ids[0], request, result);
 	}
 
 	/// The agent answers the prompt sent as `text` (`None`: the steer) with
@@ -1042,7 +1109,7 @@ impl Chat {
 			method: acp::AGENT_METHOD_NAMES.authenticate,
 			params: Value::Null,
 		};
-		self.app.answer(&mut self.ui, request, Ok(json!({})));
+		self.app.answer(&mut self.ui, 0, request, Ok(json!({})));
 	}
 
 	/// The messages sent to the agent, once `done` says enough went out.
@@ -2067,7 +2134,7 @@ fn signing_out_drops_the_accounts_limits_without_an_auth_push() {
 			method: acp::AGENT_METHOD_NAMES.logout,
 			params: Value::Null,
 		};
-		chat.app.answer(&mut chat.ui, request, Ok(json!({})));
+		chat.app.answer(&mut chat.ui, 0, request, Ok(json!({})));
 	};
 	sign_out(&mut chat);
 	assert!(chat.app.agent.quota.snapshot.is_none());
@@ -2099,7 +2166,7 @@ fn signing_in_asks_for_the_limits_again() {
 		method: acp::AGENT_METHOD_NAMES.authenticate,
 		params: Value::Null,
 	};
-	chat.app.answer(&mut chat.ui, request, Ok(json!({})));
+	chat.app.answer(&mut chat.ui, 0, request, Ok(json!({})));
 	assert!(chat.app.agent.quota.snapshot.is_none(), "it may be another account's");
 	assert!(chat.limit_facts().is_empty());
 	let asked = |sent: &[Value]| {
@@ -2126,7 +2193,7 @@ fn an_account_told_after_signing_in_still_gets_its_limits() {
 		method: acp::AGENT_METHOD_NAMES.authenticate,
 		params: Value::Null,
 	};
-	chat.app.answer(&mut chat.ui, request, Ok(json!({})));
+	chat.app.answer(&mut chat.ui, 0, request, Ok(json!({})));
 	chat
 		.app
 		.event(&mut chat.ui, auth(account("moon@example.org")));

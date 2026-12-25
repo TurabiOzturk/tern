@@ -104,8 +104,23 @@ impl App {
 				let mut blob = |bytes: Vec<u8>, mime: &str| ui.blob(bytes, mime);
 				match self.route(&note.session_id) {
 					Route::Open => {
-						if matches!(note.update, acp::SessionUpdate::UsageUpdate(_)) {
-							self.session.pending_usage.remove(&note.session_id);
+						if let acp::SessionUpdate::UsageUpdate(usage) = note.update {
+							let confirm = self.session.id.as_ref() == Some(&note.session_id);
+							if !confirm {
+								self.transcript.apply_usage_to_active(usage, now, &mut blob);
+								return;
+							}
+							if let Some(saved) = self
+								.session
+								.pending_usage
+								.values_mut()
+								.find_map(|readings| readings.remove(&note.session_id))
+							{
+								let _ = self.transcript.apply_captured_usage(saved, now, &mut blob);
+							} else {
+								self.transcript.apply_usage_to_active(usage, now, &mut blob);
+							}
+							return;
 						}
 					},
 					Route::Thread => {
@@ -117,16 +132,8 @@ impl App {
 						return;
 					},
 					Route::Either => {
-						if self.transcript.apply_thread(
-							&note.session_id.0,
-							note.update.clone(),
-							now,
-							&mut blob,
-						) {
-							return;
-						}
 						if let acp::SessionUpdate::UsageUpdate(usage) = note.update {
-							self.session.pending_usage.insert(note.session_id, usage);
+							self.record_pending_usage(&note.session_id, &usage);
 							return;
 						}
 					},
@@ -161,7 +168,7 @@ impl App {
 			},
 			Event::Answer { id, result } => {
 				if let Some(request) = self.requests.answered(id) {
-					self.answer(ui, request, result);
+					self.answer(ui, id, request, result);
 				}
 			},
 			Event::Permission { id, request } => {
@@ -239,14 +246,30 @@ impl App {
 		if self.session.opening.is_some() {
 			return Route::Thread;
 		}
-		let creating = self.session.id.is_none()
-			|| self
-				.requests
-				.in_flight(|p| matches!(p, Pending::New(..) | Pending::Fork(_)));
-		if creating {
+		if self
+			.requests
+			.in_flight(|p| matches!(p, Pending::New(..) | Pending::Fork(_)))
+		{
 			Route::Either
 		} else {
 			Route::Thread
+		}
+	}
+
+	/// Tracks an unconfirmed reading against every outstanding session creation.
+	fn record_pending_usage(&mut self, session: &acp::SessionId, usage: &acp::UsageUpdate) {
+		let requests = self
+			.requests
+			.ids(|p| matches!(p, Pending::New(..) | Pending::Fork(_)));
+		for request in requests {
+			let readings = self.session.pending_usage.entry(request).or_default();
+			if let Some(previous) = readings.get_mut(session) {
+				self
+					.transcript
+					.merge_pending_limits(previous, usage.clone());
+			} else {
+				readings.insert(session.clone(), usage.clone());
+			}
 		}
 	}
 

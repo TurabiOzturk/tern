@@ -14,7 +14,10 @@
 //! Windows) wakes the loop the same way and quits it as the user would
 //! ([`stencil_os::hangup`]): `session/close`, then the agent stopped.
 
-use std::time::{Duration, Instant};
+use std::{
+	collections::HashMap,
+	time::{Duration, Instant},
+};
 
 use flume::Receiver;
 use serde::Serialize;
@@ -353,8 +356,9 @@ struct SessionState {
 	observer:      Option<(acp::SessionId, crate::agy::Observer)>,
 	/// The session a load or resume is opening.
 	opening:       Option<acp::SessionId>,
-	/// Usage received before creation identifies the session it belongs to.
-	pending_usage: std::collections::HashMap<acp::SessionId, acp::UsageUpdate>,
+	/// Unconfirmed usage reported to an outstanding creation, tracked per
+	/// request so an overlapping second `/new` cannot discard the first reading.
+	pending_usage: HashMap<u64, HashMap<acp::SessionId, acp::UsageUpdate>>,
 	/// The folder and directories the chat moves to once the session being
 	/// loaded opens.
 	moving:        Option<(acp::SessionId, Place)>,
@@ -518,7 +522,7 @@ impl App {
 				id:            None,
 				observer:      None,
 				opening:       None,
-				pending_usage: std::collections::HashMap::new(),
+				pending_usage: HashMap::new(),
 				moving:        None,
 				kept:          None,
 				scope:         overlay::Scope::Here,
