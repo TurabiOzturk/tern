@@ -208,27 +208,39 @@ fn whitespace_only_input_keeps_the_draft_and_running_queue() {
 			assert_eq!(chat.sent(1), ["session/prompt"]);
 			chat.submit("next", Delivery::FollowUp);
 			chat.app.draft.composer.set(text, None);
+			chat.app.render(&mut chat.ui);
 			match path {
 				"enter" | "ctrl+enter" => {
 					chat
 						.app
 						.input(&mut chat.ui, tern_sdk::Input::Key(chord(path)));
 				},
+				"native-send" => {
+					let event = json!({
+						"ev": "send", "sf": SURFACE, "id": "dock.composer.editor.line.input", "text": text,
+					});
+					let bytes = format!("\x1b_tsp;e;{event}\x1b\\").into_bytes();
+					chat.input.send(bytes).expect("the terminal");
+					let input = chat
+						.ui
+						.tern
+						.next(Some(Duration::ZERO))
+						.expect("reading the terminal")
+						.expect("the send");
+					chat.app.input(&mut chat.ui, input);
+				},
 				_ => {
-					let action = if path == "native-send" {
-						dock::Action::Send(text.to_owned())
-					} else {
-						dock::Action::Submit
-					};
 					let event = tern_sdk::Event::decode(
 						serde_json::from_value(json!({
-							"ev": "action", "sf": SURFACE, "id": "dock.composer.editor", "act": "submit",
+							"ev": "action", "sf": SURFACE, "id": "dock.composer.editor.bar.send",
+							"act": "click",
 						}))
 						.expect("native event fields"),
 					);
-					chat
-						.app
-						.input(&mut chat.ui, tern_sdk::Input::Msg(Msg::Dock(action), event));
+					chat.app.input(
+						&mut chat.ui,
+						tern_sdk::Input::Msg(Msg::Dock(dock::Action::Submit), event),
+					);
 				},
 			}
 			assert_eq!(chat.app.draft.composer.text, text, "{path}");
@@ -248,6 +260,33 @@ fn whitespace_only_input_keeps_the_draft_and_running_queue() {
 }
 
 #[test]
+fn a_native_send_with_other_text_leaves_the_stored_draft() {
+	let mut chat = Chat::agy();
+	chat.submit("working", Delivery::Interrupt);
+	assert_eq!(chat.sent(1), ["session/prompt"]);
+	chat.app.draft.composer.set("stored draft", None);
+	chat.app.render(&mut chat.ui);
+	let event = json!({
+		"ev": "send", "sf": SURFACE, "id": "dock.composer.editor.line.input",
+		"text": "send this instead",
+	});
+	chat
+		.input
+		.send(format!("\x1b_tsp;e;{event}\x1b\\").into_bytes())
+		.expect("the terminal");
+	let input = chat
+		.ui
+		.tern
+		.next(Some(Duration::ZERO))
+		.expect("reading the terminal")
+		.expect("the send");
+	chat.app.input(&mut chat.ui, input);
+	assert_eq!(chat.app.draft.composer.text, "stored draft");
+	let sent = chat.wire(2);
+	assert_eq!(sent[1]["params"]["prompt"][0]["text"], "send this instead");
+}
+
+#[test]
 fn only_truly_empty_enter_advances_the_running_queue() {
 	let mut chat = Chat::agy();
 	chat.submit("working", Delivery::Interrupt);
@@ -264,7 +303,10 @@ fn only_truly_empty_enter_advances_the_running_queue() {
 			.stopping
 	);
 	assert_eq!(texts(&chat.app.prompts.queue), ["next"]);
-	chat.submit("", Delivery::Interrupt);
+	chat
+		.app
+		.input(&mut chat.ui, tern_sdk::Input::Key(chord("enter")));
+	assert_eq!(chat.sent(2), ["session/prompt", "session/cancel"]);
 	assert!(
 		chat
 			.app
@@ -275,6 +317,20 @@ fn only_truly_empty_enter_advances_the_running_queue() {
 			.stopping
 	);
 	assert_eq!(texts(&chat.app.prompts.queue), ["next"]);
+	chat.answer(Some("working"), Ok(json!({"stopReason": "cancelled"})));
+	let sent = chat.wire_until(|sent| {
+		sent
+			.iter()
+			.filter(|m| m["method"] == "session/prompt")
+			.count()
+			== 2
+	});
+	let prompts: Vec<&Value> = sent
+		.iter()
+		.filter(|m| m["method"] == "session/prompt")
+		.collect();
+	assert_eq!(prompts[1]["params"]["prompt"][0]["text"].as_str(), Some("next"));
+	assert!(texts(&chat.app.prompts.queue).is_empty());
 }
 
 #[test]
