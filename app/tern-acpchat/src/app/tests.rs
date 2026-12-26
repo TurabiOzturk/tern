@@ -202,7 +202,7 @@ fn enter_interrupts_a_running_turn_and_a_follow_up_waits_for_it() {
 #[test]
 fn whitespace_only_input_keeps_the_draft_and_running_queue() {
 	for text in ["   ", "\t \n", "\u{a0}\u{2003}"] {
-		for path in ["enter", "ctrl+enter", "native-send", "native-submit"] {
+		for path in ["enter", "ctrl+enter", "native-send"] {
 			let mut chat = Chat::agy();
 			chat.submit("working", Delivery::Interrupt);
 			assert_eq!(chat.sent(1), ["session/prompt"]);
@@ -210,11 +210,6 @@ fn whitespace_only_input_keeps_the_draft_and_running_queue() {
 			chat.app.draft.composer.set(text, None);
 			chat.app.render(&mut chat.ui);
 			match path {
-				"enter" | "ctrl+enter" => {
-					chat
-						.app
-						.input(&mut chat.ui, tern_sdk::Input::Key(chord(path)));
-				},
 				"native-send" => {
 					let event = json!({
 						"ev": "send", "sf": SURFACE, "id": "dock.composer.editor.line.input", "text": text,
@@ -230,17 +225,9 @@ fn whitespace_only_input_keeps_the_draft_and_running_queue() {
 					chat.app.input(&mut chat.ui, input);
 				},
 				_ => {
-					let event = tern_sdk::Event::decode(
-						serde_json::from_value(json!({
-							"ev": "action", "sf": SURFACE, "id": "dock.composer.editor.bar.send",
-							"act": "click",
-						}))
-						.expect("native event fields"),
-					);
-					chat.app.input(
-						&mut chat.ui,
-						tern_sdk::Input::Msg(Msg::Dock(dock::Action::Submit), event),
-					);
+					chat
+						.app
+						.input(&mut chat.ui, tern_sdk::Input::Key(chord(path)));
 				},
 			}
 			assert_eq!(chat.app.draft.composer.text, text, "{path}");
@@ -257,6 +244,21 @@ fn whitespace_only_input_keeps_the_draft_and_running_queue() {
 			assert_eq!(texts(&chat.app.prompts.queue), ["next"], "{path}");
 		}
 	}
+}
+
+#[test]
+fn the_idle_send_button_leaves_whitespace_in_the_draft() {
+	const SEND: &str = "dock.composer.editor.bar.send";
+	let mut chat = Chat::agy();
+	let whitespace = " \u{a0}\u{2003}";
+	chat.app.draft.composer.set(whitespace, None);
+	chat.act(SEND, "click", Value::Null);
+	assert_eq!(chat.app.draft.composer.text, whitespace);
+	assert!(chat.app.prompts.turn.is_none());
+
+	chat.app.draft.composer.set("do work", None);
+	chat.act(SEND, "click", Value::Null);
+	assert_eq!(chat.wire(1)[0]["params"]["prompt"][0]["text"], "do work");
 }
 
 #[test]
